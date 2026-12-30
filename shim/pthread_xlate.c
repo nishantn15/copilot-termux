@@ -357,3 +357,97 @@ int Sigaction(int sig, const struct musl_sigaction *act, struct musl_sigaction *
     }
     return rc;
 }
+
+/* ---------------------------------------------------------------------------
+ * Dlinfo: bionic has no dlinfo() at all (checked libdl.so and the headers).
+ *
+ * By 1.0.129 runtime.node imports it as a GLOBAL (not weak) symbol, so dlopen
+ * fails without it. There is one call site, and it asks for RTLD_DI_LINKMAP: it
+ * reads l_addr and l_ld from the result, then finds the same module with
+ * dl_iterate_phdr.
+ *
+ * bionic handles are opaque, so they cannot be cast to a link_map the way musl
+ * and glibc allow. Instead walk the loaded modules and find the one whose
+ * dlopen(RTLD_NOLOAD) handle equals the one we were given: bionic returns the
+ * same handle value for the same library. l_addr is dlpi_addr, exactly what the
+ * caller compares against, and l_ld comes from PT_DYNAMIC.
+ *
+ * The entries are synthetic: l_next/l_prev are NULL, so this supports looking up
+ * one module, not walking the list. They are cached per handle and never freed,
+ * because callers expect the pointer to outlive the call. Any other request
+ * fails with -1, as the real function does for requests it does not support.
+ * --------------------------------------------------------------------------- */
+#include <link.h>
+#include <stdlib.h>
+
+#define XLATE_RTLD_DI_LINKMAP 2
+#define XLATE_MAX_MODULES 1024
+
+struct dlinfo_mod { ElfW(Addr) addr; ElfW(Dyn) *dyn; char *name; };
+struct dlinfo_list { struct dlinfo_mod *m; int n; };
+struct dlinfo_cache { void *handle; struct link_map map; struct dlinfo_cache *next; };
+
+static pthread_mutex_t dlinfo_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct dlinfo_cache *dlinfo_head;
+
+static int dlinfo_collect(struct dl_phdr_info *info, size_t size, void *arg) {
+    struct dlinfo_list *l = arg;
+    (void)size;
+    if (l->n >= XLATE_MAX_MODULES) return 1;
+    struct dlinfo_mod *m = &l->m[l->n];
+    m->addr = info->dlpi_addr;
+    m->dyn = NULL;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            m->dyn = (ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    m->name = strdup(info->dlpi_name ? info->dlpi_name : "");
+    if (m->name) l->n++;
+    return 0;
+}
+
+static int dlinfo_same(const char *path, void *handle) {
+    void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+    if (!h) return 0;
+    int same = (h == handle);
+    dlclose(h);
+    return same;
+}
+
+int Dlinfo(void *handle, int request, void *out) {
+    if (request != XLATE_RTLD_DI_LINKMAP || !handle || !out) return -1;
+
+    pthread_mutex_lock(&dlinfo_lock);
+    struct dlinfo_cache *c;
+    for (c = dlinfo_head; c; c = c->next) if (c->handle == handle) break;
+    pthread_mutex_unlock(&dlinfo_lock);
+    if (c) { *(struct link_map **)out = &c->map; return 0; }
+
+    struct dlinfo_list l = { calloc(XLATE_MAX_MODULES, sizeof(struct dlinfo_mod)), 0 };
+    if (!l.m) return -1;
+    dl_iterate_phdr(dlinfo_collect, &l);
+
+    /* Collected first, probed after: no dlopen from inside the callback. The
+     * main program is entry 0 and only answers to dlopen(NULL). */
+    int hit = -1;
+    if (l.n > 0 && dlinfo_same(NULL, handle)) hit = 0;
+    for (int i = 0; hit < 0 && i < l.n; i++)
+        if (l.m[i].name[0] && dlinfo_same(l.m[i].name, handle)) hit = i;
+
+    int rc = -1;
+    if (hit >= 0 && l.m[hit].dyn && (c = calloc(1, sizeof *c))) {
+        c->handle = handle;
+        c->map.l_addr = l.m[hit].addr;
+        c->map.l_ld = l.m[hit].dyn;
+        c->map.l_name = l.m[hit].name;
+        l.m[hit].name = NULL;               /* owned by the cache now */
+        pthread_mutex_lock(&dlinfo_lock);
+        c->next = dlinfo_head;
+        dlinfo_head = c;
+        pthread_mutex_unlock(&dlinfo_lock);
+        *(struct link_map **)out = &c->map;
+        rc = 0;
+    }
+    for (int i = 0; i < l.n; i++) free(l.m[i].name);
+    free(l.m);
+    return rc;
+}

@@ -326,7 +326,7 @@ export PATH="$HOME/.local/bin:$PATH"  # Add to ~/.bashrc
 - Termux 0.118+ on Android 13/14/15
 - ARM64 (aarch64) devices
 - Node.js v24+/v25+
-- `@github/copilot` 1.0.45 → **1.0.102** (1.0.85+ needs `shim/extract_sea.py`; 1.0.91+ needs the `Sigaction` translator) (1.0.46+ requires Termux `clang`, `patchelf`, `python3`, `pyelftools`, `ca-certificates`, and `libunwind.a` from `ndk-sysroot`)
+- `@github/copilot` 1.0.45 → **1.0.129** (1.0.85+ needs `shim/extract_sea.py`; 1.0.91+ needs the `Sigaction` translator) (1.0.46+ requires Termux `clang`, `patchelf`, `python3`, `pyelftools`, `ca-certificates`, and `libunwind.a` from `ndk-sysroot`)
 
 ## License
 
@@ -448,6 +448,38 @@ already-renamed name as `MISSING` and fails, and the wrapper then skipped the
 rename silently. So a tree patched by an older wrapper could never pick up a
 newly added symbol. It now passes only names still under their original
 spelling.
+
+### 1.0.129: `dlinfo` does not exist on bionic
+
+Going from 1.0.102 to 1.0.129, `runtime.node` gained a hard (non-weak) import
+that bionic has in no form, so the module would not load:
+
+```
+dlopen failed: cannot locate symbol "dlinfo" referenced by "runtime.node"
+```
+
+There is one call site and it asks for `RTLD_DI_LINKMAP`. It reads `l_addr` and
+`l_ld`, then finds the same module with `dl_iterate_phdr`. bionic handles are
+opaque, so they cannot be cast to a `link_map`. `Dlinfo` in `pthread_xlate.c`
+walks the loaded modules instead, and matches the one whose
+`dlopen(RTLD_NOLOAD)` handle equals the one passed in. It is applied with the
+usual same-length `.dynstr` rename. It supports that one request only, and the
+returned entry has no `l_next`/`l_prev`.
+
+The other new struct-based imports (`statvfs`, `getifaddrs`, `link_map`) have the
+same layout on both libcs, and `posix_spawn` types are smaller on bionic, so they
+need no translation.
+
+Verified: everything patched except `dlinfo` 3/3 fail to load, with it 3/3 load;
+TUI 5/5 exit 0 with full render; headless shell tools; 4 MCP servers; `?1002h` on
+start and `?1002l` on exit; 18 s first launch (325 MB unpacked), then 1.4 s.
+
+### `Model "..." is not available`
+
+Not a Termux problem. The model in `~/.copilot/settings.json` is no longer offered
+to the account. 1.0.102 only logged a warning and answered with the default model;
+1.0.129 stops with this error in headless mode. Pick a current one with `/model`,
+or pass `--model`.
 
 ### 1.0.102: app code moved to `cli-main.js`
 

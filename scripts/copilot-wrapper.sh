@@ -106,7 +106,9 @@ MUTEX_EXTRA_SYMS="pthread_mutexattr_gettype pthread_mutexattr_setpshared pthread
 # HIDDEN - so LD_PRELOAD cannot supply it and the shim cannot even define it
 # (duplicate symbol against crtbegin_so.o). runtime.node imports it from 1.0.85.
 # atexit -> Atexit is the same length, which the .dynstr rename requires.
-AVAIL_SYMS="atexit"
+# dlinfo does not exist on bionic in any form; runtime.node imports it as a
+# hard (non-weak) symbol by 1.0.129, so the dlopen fails without a translator.
+AVAIL_SYMS="atexit dlinfo"
 # struct sigaction has a different FIELD ORDER on bionic LP64 (sa_flags first,
 # 8-byte mask) than musl (handler first, 128-byte mask). Passed through as-is,
 # bionic reads the handler out of musl's mask. From 1.0.91 runtime.node installs
@@ -235,7 +237,7 @@ runtime_is_patched() {
         readelf -d "$f" 2>/dev/null | command grep -q 'libpthread_xlate\.so' || return 1
         readelf --dyn-syms -W "$f" 2>/dev/null | command grep ' UND ' | awk '{print $8}' \
             | command grep -q -e '^pthread_mutexattr' -e '^pthread_condattr' \
-                              -e '^atexit$' -e '^atexit@' -e '^sigaction$' -e '^sigaction@' && return 1
+                              -e '^atexit$' -e '^atexit@' -e '^dlinfo$' -e '^dlinfo@' -e '^sigaction$' -e '^sigaction@' && return 1
     done
     return 0
 }
